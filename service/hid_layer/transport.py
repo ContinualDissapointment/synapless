@@ -11,6 +11,7 @@ access on these interfaces.
 """
 
 import os
+import threading
 import time
 import logging
 from typing import Optional
@@ -65,7 +66,10 @@ def _find_control_path(vid: int, pid: int) -> Optional[str]:
 class HIDTransport:
     """
     Thin wrapper around a single opened HID device.
-    Thread-safety: the caller (DeviceManager) must serialize access.
+
+    Thread-safe: the API serves requests from a thread pool, and a request is a
+    send_feature_report followed by get_feature_report. Without the lock, two
+    concurrent requests can interleave and each read the other's response.
     """
 
     def __init__(self, vid: int, pid: int):
@@ -73,8 +77,13 @@ class HIDTransport:
         self.pid = pid
         self._device = None
         self._path: Optional[str] = None
+        self._lock = threading.RLock()
 
     def open(self) -> None:
+        with self._lock:
+            self._open_locked()
+
+    def _open_locked(self) -> None:
         path = _find_control_path(self.vid, self.pid)
         if path is None:
             raise IOError(f"No HID path found for {self.vid:04X}:{self.pid:04X}")
@@ -84,6 +93,10 @@ class HIDTransport:
         log.debug("Opened HID %04X:%04X path=%s", self.vid, self.pid, path)
 
     def close(self) -> None:
+        with self._lock:
+            self._close_locked()
+
+    def _close_locked(self) -> None:
         if self._device:
             try:
                 self._device.close()
@@ -96,6 +109,10 @@ class HIDTransport:
         Send a report and read back the response.
         Returns the response RazerReport, or None on timeout/error.
         """
+        with self._lock:
+            return self._send_locked(report)
+
+    def _send_locked(self, report: RazerReport) -> Optional[RazerReport]:
         if self._device is None:
             raise IOError("HID device is not open")
 
@@ -130,18 +147,24 @@ class HIDTransport:
 
     def send_no_response(self, report: RazerReport) -> bool:
         """Send without reading back (for fire-and-forget commands like custom frames)."""
-        if self._device is None:
-            raise IOError("HID device is not open")
-        buf = bytes([0x00]) + report.to_bytes()
-        return self._device.send_feature_report(buf) >= 0
+        with self._lock:
+            if self._device is None:
+                raise IOError("HID device is not open")
+            buf = bytes([0x00]) + report.to_bytes()
+            try:
+                return self._device.send_feature_report(buf) >= 0
+            except OSError as exc:
+                log.warning("HID write failed: %s", exc)
+                return False
 
     @property
     def is_open(self) -> bool:
         return self._device is not None
 
     def reopen(self) -> None:
-        self.close()
-        self.open()
+        with self._lock:
+            self._close_locked()
+            self._open_locked()
 
 
 def enumerate_razer_devices() -> list[dict]:

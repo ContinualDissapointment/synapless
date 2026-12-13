@@ -76,7 +76,7 @@ DEVICE_PATH = r"\\.\SynaplessFilter"
 
 
 def is_driver_loaded() -> bool:
-    """Return True if kbfiltr.sys is running and \\.\SynaplessFilter is reachable."""
+    r"""Return True if kbfiltr.sys is running and \\.\SynaplessFilter is reachable."""
     h = _k32.CreateFileW(
         DEVICE_PATH, 0xC0000000, 0x03, None, 3, 0x80, None,
     )
@@ -452,9 +452,14 @@ def enable_test_signing() -> bool:
 
 
 def _is_test_signing_on() -> bool:
+    # Look at the testsigning line itself; "yes" appears elsewhere in the
+    # output (e.g. other boot options), which made this report "on" wrongly.
     r = _run(["bcdedit", "/enum", "{current}"])
-    text = r.stdout.lower()
-    return "testsigning" in text and "yes" in text
+    for line in r.stdout.lower().splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "testsigning":
+            return parts[1] == "yes"
+    return False
 
 
 # ── CLI ───────────────────────────────────────────────────────────────────────

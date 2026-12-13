@@ -20,6 +20,9 @@ a = Analysis(
         ('driver/kbfiltr/kbfiltr.sys', 'driver/kbfiltr'),
     ],
     hiddenimports=hid_hidden + pynput_hidden + [
+        # entry points reached from main.py
+        'service.agent',
+        'service.driver_install',
         # pywin32 service support
         'win32timezone',
         'win32service',

@@ -1,4 +1,4 @@
-"""
+r"""
 kbfiltr_client.py — Python ctypes client for kbfiltr.sys.
 
 Opens \\.\SynaplessFilter, sends the macro scan-code list via IOCTL, and
@@ -187,7 +187,7 @@ class KbfiltrClient:
         return self._handle is not None
 
     def open(self) -> bool:
-        """
+        r"""
         Open \\.\SynaplessFilter (two handles).
         Returns True on success, False if the driver is not loaded.
         """
@@ -309,6 +309,10 @@ class KbfiltrClient:
 
     def close(self):
         if self._handle:
+            # Clear the driver's suppression list first. It lives in the driver
+            # until changed, so otherwise the Tartarus macro keys stay swallowed
+            # (with nobody reading them) after synapless exits.
+            self.set_macro_keys(set())
             h_read  = self._handle
             h_ioctl = self._ioctl_handle
             self._handle       = None  # signals read_events loop to stop

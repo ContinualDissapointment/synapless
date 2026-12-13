@@ -31,6 +31,11 @@ jobs:
           pip install pywin32
           pip install -e ".[client]"
 
+      - name: Tests
+        run: |
+          pip install -e ".[dev]"
+          pytest -q
+
       - name: Build executable
         run: pyinstaller synapless.spec
 

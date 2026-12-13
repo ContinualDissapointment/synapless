@@ -18,7 +18,10 @@ class OpenRazerClient:
     """Top-level client — mirrors openrazer.client.DeviceManager."""
 
     def __init__(self, base_url: str = DEFAULT_URL, timeout: float = 5.0):
-        self._http = httpx.Client(base_url=base_url, timeout=timeout)
+        # The service rejects state-changing requests without this header
+        # (protection against web pages poking the local API).
+        self._http = httpx.Client(base_url=base_url, timeout=timeout,
+                                  headers={"X-Synapless": "1"})
 
     def close(self) -> None:
         self._http.close()
