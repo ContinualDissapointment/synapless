@@ -36,8 +36,14 @@ log = logging.getLogger(__name__)
 
 # ── Shared run logic ──────────────────────────────────────────────────────────
 
-def run_service() -> None:
-    """Start DeviceManager + uvicorn; block until _shutdown_event is set."""
+def run_service(in_process_macros: bool) -> None:
+    """Start DeviceManager + uvicorn; block until _shutdown_event is set.
+
+    in_process_macros: True for `debug` (runs in the user's session). The
+    Windows Service runs in session 0, where injected keystrokes and keyboard
+    hooks can't reach the desktop, so it only stores macros and serves them to
+    the per-user agent (`synapless agent`).
+    """
     import uvicorn
     from .device_manager import DeviceManager
     from .macro_manager import MacroManager
@@ -48,7 +54,11 @@ def run_service() -> None:
     set_manager(manager)
 
     macros = MacroManager()
-    macros.start()
+    if in_process_macros:
+        macros.start()
+    else:
+        log.info("Service mode: macros are played by the per-user agent "
+                 "(synapless agent install)")
     set_macro_manager(macros)
 
     config = uvicorn.Config(
@@ -111,7 +121,7 @@ try:
                 servicemanager.PYS_SERVICE_STARTED,
                 (self._svc_name_, ""),
             )
-            run_service()
+            run_service(in_process_macros=False)
 
     _WIN32_AVAILABLE = True
 except ImportError:
@@ -128,7 +138,7 @@ def debug_run() -> None:
         _shutdown_event.set()
 
     signal.signal(signal.SIGINT, _sigint)
-    run_service()
+    run_service(in_process_macros=True)
 
 
 # ── Entry point ───────────────────────────────────────────────────────────────

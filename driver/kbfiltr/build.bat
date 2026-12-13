@@ -31,6 +31,7 @@ set INC=/I"%MSVC_INC%" ^
 set LIBS="%WINKIT%\Lib\%WDKVER%\km\x64\ntoskrnl.lib" ^
          "%WINKIT%\Lib\%WDKVER%\km\x64\hal.lib" ^
          "%WINKIT%\Lib\%WDKVER%\km\x64\wdm.lib" ^
+         "%WINKIT%\Lib\%WDKVER%\km\x64\wdmsec.lib" ^
          "%WINKIT%\Lib\%WDKVER%\km\x64\BufferOverflowK.lib"
 
 rem ── Compiler flags ────────────────────────────────────────────────────────────

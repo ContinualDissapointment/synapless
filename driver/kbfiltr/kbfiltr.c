@@ -30,26 +30,33 @@
  *   2. DeviceIoControl(IOCTL_SYNAPLESS_SET_MACRO_KEYS, scanCodes, n*2)
  *   3. Loop: ReadFile() — blocks until a suppressed key event is available.
  *            Returns one SYNAPLESS_KEY_EVENT per call.
+ *
+ * Events that arrive while no ReadFile is pending are kept in a small ring
+ * buffer (EVENT_RING_SIZE) instead of being dropped: kbdhid delivers several
+ * records per callback (two keys at once, press+release), and a lost key-up
+ * left "hold" macros repeating forever.
+ *
+ * Access: the control device is restricted to SYSTEM and Administrators
+ * (IoCreateDeviceSecure). When the last handle is closed the macro list is
+ * cleared, so macro keys don't stay swallowed after synapless exits.
  */
 
 #include <wdm.h>
+#include <wdmsec.h>
 #include <kbdmou.h>
 #include <ntddkbd.h>
 #include "kbfiltr.h"
 
-/* ObSetSecurityObjectByPointer — not declared in wdm.h but exported from
-   ntoskrnl.exe.  Used to apply a NULL DACL to the control device so the
-   synapless service can open it without requiring administrator privileges. */
-NTSTATUS NTAPI ObSetSecurityObjectByPointer(
-    PVOID                Object,
-    SECURITY_INFORMATION SecurityInformation,
-    PSECURITY_DESCRIPTOR SecurityDescriptor
-);
+/* Class GUID for the control device (required by IoCreateDeviceSecure). */
+/* {6B1C8F5E-3D2A-4E7B-9C41-5A0F2E8D7B13} */
+static const GUID GUID_SYNAPLESS_CTRL =
+    { 0x6b1c8f5e, 0x3d2a, 0x4e7b, { 0x9c, 0x41, 0x5a, 0x0f, 0x2e, 0x8d, 0x7b, 0x13 } };
 
 /* ── Constants ──────────────────────────────────────────────────────────────── */
 
 #define DRIVER_TAG    'lFbK'   /* pool tag: 'KbFl' reversed */
 #define DEDUP_100NS   150000ULL /* 15 ms in 100-ns units     */
+#define EVENT_RING_SIZE 64      /* buffered events when no read is pending */
 
 static const UNICODE_STRING gDeviceName =
     RTL_CONSTANT_STRING(L"\\Device\\SynaplessFilter");
@@ -69,8 +76,21 @@ typedef struct _CTRL_EXT {
     USHORT     MacroCodes[SYNAPLESS_MAX_MACRO_KEYS];
     ULONG      MacroCount;
 
-    /* per-scan-code dedup timestamp (100-ns interrupt time) */
-    ULONGLONG  LastFire[256];
+    /* EventLock guards the ring, the dedup table, and the hand-off between
+       "is a read pending?" and "queue the event". Lock order: EventLock, then
+       the CSQ lock (taken inside IoCsqInsertIrp / IoCsqRemoveNextIrp). */
+    KSPIN_LOCK          EventLock;
+    SYNAPLESS_KEY_EVENT Ring[EVENT_RING_SIZE];
+    ULONG               RingHead;   /* next to read  */
+    ULONG               RingCount;
+    ULONG               Dropped;    /* ring overflowed (oldest discarded) */
+
+    /* per-scan-code dedup timestamp (100-ns interrupt time), separately for
+       make [0] and break [1] so a quick tap's key-up isn't taken for the
+       duplicate of its key-down. */
+    ULONGLONG  LastFire[2][256];
+
+    LONG       OpenHandles;
 } CTRL_EXT, *PCTRL_EXT;
 
 /* Filter device (one per matched HID keyboard interface) */
@@ -136,19 +156,23 @@ static VOID CsqRemoveIrp(PIO_CSQ Csq, PIRP Irp)
     RemoveEntryList(&Irp->Tail.Overlay.ListEntry);
 }
 
+/* PeekContext: NULL = any IRP; otherwise only IRPs for that FILE_OBJECT
+   (used on IRP_MJ_CLEANUP to cancel the reads of the handle being closed). */
 static PIRP CsqPeekNextIrp(PIO_CSQ Csq, PIRP Irp, PVOID PeekContext)
 {
     PCTRL_EXT  ext   = CONTAINING_RECORD(Csq, CTRL_EXT, Csq);
     PLIST_ENTRY head  = &ext->CsqList;
     PLIST_ENTRY next;
-    UNREFERENCED_PARAMETER(PeekContext);
 
     next = (Irp == NULL) ? head->Flink
                          : Irp->Tail.Overlay.ListEntry.Flink;
 
     while (next != head) {
         PIRP irp = CONTAINING_RECORD(next, IRP, Tail.Overlay.ListEntry);
-        return irp;
+        if (PeekContext == NULL ||
+            IoGetCurrentIrpStackLocation(irp)->FileObject == (PFILE_OBJECT)PeekContext)
+            return irp;
+        next = next->Flink;
     }
     return NULL;
 }
@@ -220,30 +244,56 @@ static VOID KbfiltrServiceCallback(
             continue;
         }
 
-        /* Dedup: the Tartarus has two keyboard HID interfaces; suppress the
-           second WM_INPUT that arrives within 15 ms for the same scan code. */
-        now = KeQueryInterruptTime();
-        if (code < 256) {
-            if (now - ctrlExt->LastFire[code] < DEDUP_100NS) {
-                consumed++;
-                continue; /* duplicate — swallow silently */
-            }
-            ctrlExt->LastFire[code] = now;
-        }
-
-        /* Notify usermode: complete the oldest pending ReadFile IRP. */
         {
-            PIRP pending = IoCsqRemoveNextIrp(&ctrlExt->Csq, NULL);
+            PIRP    pending = NULL;
+            BOOLEAN dup     = FALSE;
+            ULONG   isBreak = (cur->Flags & KEY_BREAK) ? 1 : 0;
+
+            KeAcquireSpinLockAtDpcLevel(&ctrlExt->EventLock);
+
+            /* Dedup: the Tartarus has two keyboard HID interfaces; both report
+               the same transition. Swallow the second within 15 ms. */
+            now = KeQueryInterruptTime();
+            if (code < 256) {
+                if (now - ctrlExt->LastFire[isBreak][code] < DEDUP_100NS) {
+                    dup = TRUE;
+                } else {
+                    ctrlExt->LastFire[isBreak][code] = now;
+                }
+            }
+
+            if (!dup) {
+                /* Hand the event to a pending ReadFile, or buffer it. */
+                pending = IoCsqRemoveNextIrp(&ctrlExt->Csq, NULL);
+                if (pending) {
+                    PSYNAPLESS_KEY_EVENT evt =
+                        (PSYNAPLESS_KEY_EVENT)pending->AssociatedIrp.SystemBuffer;
+                    evt->MakeCode = cur->MakeCode;
+                    evt->Flags    = cur->Flags;
+                } else {
+                    ULONG slot;
+                    if (ctrlExt->RingCount == EVENT_RING_SIZE) {
+                        /* Full: drop the oldest so the newest (often a key-up)
+                           survives. */
+                        ctrlExt->RingHead = (ctrlExt->RingHead + 1) % EVENT_RING_SIZE;
+                        ctrlExt->RingCount--;
+                        ctrlExt->Dropped++;
+                    }
+                    slot = (ctrlExt->RingHead + ctrlExt->RingCount) % EVENT_RING_SIZE;
+                    ctrlExt->Ring[slot].MakeCode = cur->MakeCode;
+                    ctrlExt->Ring[slot].Flags    = cur->Flags;
+                    ctrlExt->RingCount++;
+                }
+            }
+
+            KeReleaseSpinLockFromDpcLevel(&ctrlExt->EventLock);
+
+            /* Complete outside the spin lock. */
             if (pending) {
-                PSYNAPLESS_KEY_EVENT evt =
-                    (PSYNAPLESS_KEY_EVENT)pending->AssociatedIrp.SystemBuffer;
-                evt->MakeCode = cur->MakeCode;
-                evt->Flags    = cur->Flags;
                 pending->IoStatus.Status      = STATUS_SUCCESS;
                 pending->IoStatus.Information = sizeof(SYNAPLESS_KEY_EVENT);
                 IoCompleteRequest(pending, IO_NO_INCREMENT);
             }
-            /* If no pending IRP the event is dropped — Python polls fast enough. */
         }
         consumed++;
     }
@@ -330,8 +380,43 @@ NTSTATUS KbfiltrPower(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 
 NTSTATUS KbfiltrCreateClose(PDEVICE_OBJECT DeviceObject, PIRP Irp)
 {
+    PCTRL_EXT          ctrlExt;
+    PIO_STACK_LOCATION stack;
+
     if (DeviceObject != gCtrlDevice)
         return KbfiltrPassThrough(DeviceObject, Irp);
+
+    ctrlExt = (PCTRL_EXT)DeviceObject->DeviceExtension;
+    stack   = IoGetCurrentIrpStackLocation(Irp);
+
+    if (stack->MajorFunction == IRP_MJ_CREATE) {
+        InterlockedIncrement(&ctrlExt->OpenHandles);
+    } else if (stack->MajorFunction == IRP_MJ_CLEANUP) {
+        PIRP  irp;
+        KIRQL irql;
+
+        /* Cancel this handle's pending reads so CloseHandle unblocks a
+           ReadFile waiting in another thread. */
+        while ((irp = IoCsqRemoveNextIrp(&ctrlExt->Csq, stack->FileObject)) != NULL) {
+            irp->IoStatus.Status      = STATUS_CANCELLED;
+            irp->IoStatus.Information = 0;
+            IoCompleteRequest(irp, IO_NO_INCREMENT);
+        }
+
+        /* Last handle gone (synapless exited or crashed): stop swallowing the
+           macro keys and forget buffered events. */
+        if (InterlockedDecrement(&ctrlExt->OpenHandles) == 0) {
+            KeAcquireSpinLock(&ctrlExt->MacroLock, &irql);
+            ctrlExt->MacroCount = 0;
+            KeReleaseSpinLock(&ctrlExt->MacroLock, irql);
+
+            KeAcquireSpinLock(&ctrlExt->EventLock, &irql);
+            ctrlExt->RingHead  = 0;
+            ctrlExt->RingCount = 0;
+            KeReleaseSpinLock(&ctrlExt->EventLock, irql);
+        }
+    }
+
     Irp->IoStatus.Status      = STATUS_SUCCESS;
     Irp->IoStatus.Information = 0;
     IoCompleteRequest(Irp, IO_NO_INCREMENT);
@@ -358,10 +443,35 @@ NTSTATUS KbfiltrRead(PDEVICE_OBJECT DeviceObject, PIRP Irp)
         return STATUS_BUFFER_TOO_SMALL;
     }
 
-    /* Queue the IRP; it will be completed by KbfiltrServiceCallback. */
-    IoMarkIrpPending(Irp);
-    IoCsqInsertIrp(&ctrlExt->Csq, Irp, NULL);
-    return STATUS_PENDING;
+    {
+        KIRQL               irql;
+        BOOLEAN             haveEvent = FALSE;
+        SYNAPLESS_KEY_EVENT ev        = { 0, 0 };
+
+        /* Under EventLock, either take a buffered event or queue the IRP, so
+           an event can't slip in between "ring is empty" and "IRP queued". */
+        KeAcquireSpinLock(&ctrlExt->EventLock, &irql);
+        if (ctrlExt->RingCount > 0) {
+            ev = ctrlExt->Ring[ctrlExt->RingHead];
+            ctrlExt->RingHead = (ctrlExt->RingHead + 1) % EVENT_RING_SIZE;
+            ctrlExt->RingCount--;
+            haveEvent = TRUE;
+        } else {
+            /* Queue the IRP; KbfiltrServiceCallback completes it. */
+            IoMarkIrpPending(Irp);
+            IoCsqInsertIrp(&ctrlExt->Csq, Irp, NULL);
+        }
+        KeReleaseSpinLock(&ctrlExt->EventLock, irql);
+
+        if (!haveEvent)
+            return STATUS_PENDING;
+
+        *(PSYNAPLESS_KEY_EVENT)Irp->AssociatedIrp.SystemBuffer = ev;
+        Irp->IoStatus.Status      = STATUS_SUCCESS;
+        Irp->IoStatus.Information = sizeof(SYNAPLESS_KEY_EVENT);
+        IoCompleteRequest(Irp, IO_NO_INCREMENT);
+        return STATUS_SUCCESS;
+    }
 }
 
 /* DeviceIoControl — handle IOCTL_SYNAPLESS_SET_MACRO_KEYS. */
@@ -476,14 +586,19 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     DriverObject->DriverUnload              = KbfiltrUnload;
     DriverObject->DriverExtension->AddDevice = KbfiltrAddDevice;
 
-    /* Create the control device. */
-    status = IoCreateDevice(
+    /* Create the control device: SYSTEM and Administrators only. It used to
+       get a NULL DACL, which let any process (any user) read Tartarus key
+       presses and change which keys are swallowed. The synapless service runs
+       as SYSTEM and the macro agent runs elevated, so neither needs more. */
+    status = IoCreateDeviceSecure(
         DriverObject,
         sizeof(CTRL_EXT),
         (PUNICODE_STRING)&gDeviceName,
-        FILE_DEVICE_KEYBOARD,
+        FILE_DEVICE_UNKNOWN,
         FILE_DEVICE_SECURE_OPEN,
         FALSE,
+        &SDDL_DEVOBJ_SYS_ALL_ADM_ALL,
+        &GUID_SYNAPLESS_CTRL,
         &gCtrlDevice);
 
     if (!NT_SUCCESS(status)) return status;
@@ -492,6 +607,7 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
     RtlZeroMemory(ctrlExt, sizeof(CTRL_EXT));
 
     KeInitializeSpinLock(&ctrlExt->MacroLock);
+    KeInitializeSpinLock(&ctrlExt->EventLock);
     KeInitializeSpinLock(&ctrlExt->CsqLock);
     InitializeListHead(&ctrlExt->CsqList);
 
@@ -523,21 +639,6 @@ NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
         return status;
     }
 
-    /* Grant all users read+write on the control device so the synapless
-       service can open \\.\SynaplessFilter without running elevated.
-       wdm.h only defines PSECURITY_DESCRIPTOR as PVOID, so we allocate a
-       raw buffer large enough for the opaque struct (40 bytes on x64). */
-    {
-        UCHAR                sdBuf[256];
-        PSECURITY_DESCRIPTOR psd = (PSECURITY_DESCRIPTOR)sdBuf;
-        RtlZeroMemory(sdBuf, sizeof(sdBuf));
-        if (NT_SUCCESS(RtlCreateSecurityDescriptor(
-                psd, SECURITY_DESCRIPTOR_REVISION))) {
-            RtlSetDaclSecurityDescriptor(psd, TRUE, NULL, FALSE);
-            ObSetSecurityObjectByPointer(
-                gCtrlDevice, DACL_SECURITY_INFORMATION, psd);
-        }
-    }
 
     return status;
 }

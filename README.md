@@ -39,9 +39,18 @@ To install as a Windows Service that starts automatically:
 ```powershell
 .\synapless.exe install
 .\synapless.exe start
+.\synapless.exe agent install   # macros: see below
 .\synapless.exe stop
 .\synapless.exe remove
 ```
+
+**Macros with the service:** Windows runs services in an isolated session
+(session 0) that can't type into your desktop, so the service handles lighting
+and the API, and a small **macro agent** plays macros from your own session.
+`agent install` registers it to start (elevated) when you log in; run
+`schtasks /Run /TN "Synapless Macro Agent"` to start it right away, and
+`agent remove` to undo. `debug` mode runs in your session and plays macros
+itself, so it doesn't need the agent.
 
 Logs: `C:\ProgramData\openrazer-win\logs\service.log`
 
@@ -75,7 +84,14 @@ bcdedit /set testsigning on
 # Reboot
 ```
 
-A small "Test Mode" watermark will appear in the bottom-right corner of the desktop. This is cosmetic only.
+A "Test Mode" watermark appears in the corner of the desktop. Before enabling it, know what it does — it is **not** just cosmetic:
+
+- **Security:** Windows will load *any* test-signed kernel driver, not just this one. That removes a real barrier against kernel-level malware.
+- **Games:** many anti-cheat systems (e.g. Vanguard, FACEIT, some Easy Anti-Cheat titles) refuse to run in test mode.
+- **Secure Boot** must be off; `bcdedit` refuses the setting while it is on.
+- If test mode is later turned off (or a BIOS reset re-enables Secure Boot) while the filter is still installed, the Tartarus stops working until you run `driver uninstall`.
+
+If any of that is a problem, skip the driver: macros still work through the fallback below.
 
 **Step 2 — Install the filter driver:**
 
@@ -86,7 +102,11 @@ A small "Test Mode" watermark will appear in the bottom-right corner of the desk
 
 **Step 3 — Replug the Tartarus Pro** so Windows re-enumerates it with the filter attached.
 
-**Step 4 — Start the service** and configure macros via the web UI at `http://127.0.0.1:8083`.
+**Step 4 — Start synapless** (`debug`, or the service plus `agent install`) and configure macros via the web UI at `http://127.0.0.1:8083`.
+
+The driver's control device is limited to SYSTEM and Administrators, so whatever opens it (debug mode, or the agent) must run elevated — `agent install` sets that up. When synapless exits, the driver stops swallowing the macro keys.
+
+> The `kbfiltr.sys` in the repo is a prebuilt binary. After changing `kbfiltr.c`, rebuild it with `driver\kbfiltr\build.bat` and test-sign it before installing.
 
 ### Uninstall driver
 
@@ -100,11 +120,33 @@ bcdedit /set testsigning off
 
 Macros still work via a fallback hook (`WH_KEYBOARD_LL` + Raw Input). The fallback is slightly noisier: the very first keypress after a >1 s idle period also types the trigger key before the macro fires. Every subsequent press is clean.
 
+The fallback only reacts to keys from a Razer keypad, and picks up a Tartarus that's plugged in later. (Previously, with no Razer keyboard found, it hijacked the macro keys on *every* keyboard; set `SYNAPLESS_ALL_KEYBOARDS=1` if you really want that.)
+
+### Macro sequences
+
+Comma-separated steps; `+` joins a combo; `:N` after a step waits N ms (recorded macros):
+
+```
+ctrl+c, ctrl+v          f5:80, enter          win+r
+```
+
+Single characters type themselves. Named keys: `ctrl alt shift win enter space tab esc backspace delete up down left right home end page_up page_down insert print_screen caps_lock num_lock scroll_lock pause menu f1`–`f20`, media keys (`media_play_pause`, `media_volume_mute`, `media_volume_up`, `media_volume_down`, `media_next`, `media_prev`), and `comma`, `colon`, `plus` for those characters. Unknown names are rejected when saving.
+
+Macros are stored in `C:\ProgramData\synapless\macros.json` (writable by Administrators/SYSTEM only), shared by debug mode and the service. Macros saved by older versions in `%APPDATA%\synapless` are migrated automatically.
+
 ---
 
 ## REST API
 
 All routes under `/api/v1`. Interactive docs at `http://127.0.0.1:8083/docs`.
+
+**Every request that changes something must send `X-Synapless: 1`**, and requests must be addressed to `127.0.0.1` or `localhost`. Without this, any web page you visited could change your lighting or rewrite your macros (a macro is a keystroke program, so that's effectively running commands as you). `GET` requests don't need the header.
+
+```powershell
+curl.exe -X POST http://127.0.0.1:8083/api/v1/devices/SERIAL/lighting/spectrum -H "X-Synapless: 1"
+```
+
+Failed device writes return `502` instead of `{"ok": true}`.
 
 ### Devices
 ```
@@ -134,12 +176,13 @@ Mouse zones: swap `lighting/` for `lighting/logo/` or `lighting/scroll/`.
 import httpx
 serial = "YOUR_SERIAL"
 base = f"http://127.0.0.1:8083/api/v1/devices/{serial}"
+H = {"X-Synapless": "1"}
 
-# Paint row 0 red
-httpx.post(f"{base}/lighting/keyrow", json={
+# Paint row 0 red (max 25 keys per call)
+httpx.post(f"{base}/lighting/keyrow", headers=H, json={
     "row": 0, "start_col": 0, "colors": [[255,0,0]] * 22
 })
-httpx.post(f"{base}/lighting/custom")
+httpx.post(f"{base}/lighting/custom", headers=H)
 ```
 
 ### Macros
@@ -162,6 +205,8 @@ GET  /api/v1/devices/{serial}/battery
 
 ---
 
+`pylib.client.OpenRazerClient` sends the header for you.
+
 ## Python client
 
 ```python
@@ -179,6 +224,15 @@ with OpenRazerClient() as c:
 ```
 
 ---
+
+## Tests
+
+```powershell
+pip install -e ".[dev]"
+pytest
+```
+
+No hardware needed; devices are faked.
 
 ## Build from source
 

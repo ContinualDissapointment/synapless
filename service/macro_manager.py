@@ -1,4 +1,4 @@
-"""
+r"""
 Macro engine — maps keypresses to configurable action sequences.
 
 Modes:
@@ -52,8 +52,31 @@ except Exception:
 
 log = logging.getLogger(__name__)
 
-CONFIG_DIR = pathlib.Path(os.environ.get("APPDATA", os.path.expanduser("~"))) / "synapless"
+# Shared location (not %APPDATA%): the Windows Service runs as SYSTEM, whose
+# APPDATA is under System32, so it never saw macros saved in debug mode.
+CONFIG_DIR = pathlib.Path(os.environ.get("PROGRAMDATA", "C:/ProgramData")) / "synapless"
 MACRO_FILE = CONFIG_DIR / "macros.json"
+_LEGACY_MACRO_FILE = pathlib.Path(os.environ.get("APPDATA", os.path.expanduser("~"))) / "synapless" / "macros.json"
+
+
+def _secure_config_dir() -> None:
+    """Create CONFIG_DIR so only SYSTEM/Administrators can write it.
+
+    ProgramData lets ordinary users create files by default; macros are
+    keystroke programs, so another account must not be able to plant them.
+    """
+    if CONFIG_DIR.exists():
+        return
+    CONFIG_DIR.mkdir(parents=True, exist_ok=True)
+    if os.name == "nt":
+        import subprocess
+        subprocess.run(
+            ["icacls", str(CONFIG_DIR), "/inheritance:r",
+             "/grant:r", "*S-1-5-18:(OI)(CI)F",      # SYSTEM
+             "/grant:r", "*S-1-5-32-544:(OI)(CI)F",  # Administrators
+             "/grant:r", "*S-1-5-32-545:(OI)(CI)RX"],  # Users: read
+            capture_output=True, check=False,
+        )
 
 try:
     from pynput import keyboard as _kb
@@ -67,6 +90,30 @@ except Exception as _e:
 
 # ── Key injection helpers ──────────────────────────────────────────────────────
 
+# Named keys usable in sequences → pynput Key attribute name.
+_SPECIAL_NAMES: dict[str, str] = {
+    'ctrl': 'ctrl', 'alt': 'alt', 'shift': 'shift',
+    'win': 'cmd', 'cmd': 'cmd', 'super': 'cmd',
+    'enter': 'enter', 'return': 'enter',
+    'space': 'space', 'tab': 'tab',
+    'esc': 'esc', 'escape': 'esc',
+    'backspace': 'backspace', 'delete': 'delete',
+    'up': 'up', 'down': 'down', 'left': 'left', 'right': 'right',
+    'home': 'home', 'end': 'end',
+    'page_up': 'page_up', 'page_down': 'page_down',
+    'insert': 'insert', 'print_screen': 'print_screen',
+    'caps_lock': 'caps_lock', 'num_lock': 'num_lock', 'scroll_lock': 'scroll_lock',
+    'pause': 'pause', 'menu': 'menu',
+    'media_play_pause': 'media_play_pause', 'media_volume_mute': 'media_volume_mute',
+    'media_volume_up': 'media_volume_up', 'media_volume_down': 'media_volume_down',
+    'media_next': 'media_next', 'media_prev': 'media_previous',
+    'media_previous': 'media_previous',
+    **{f'f{i}': f'f{i}' for i in range(1, 21)},
+}
+
+# Characters that are part of the sequence syntax, spelled out by name.
+_CHAR_NAMES: dict[str, str] = {'comma': ',', 'colon': ':', 'plus': '+'}
+
 _SPECIALS: dict = {}
 
 def _build_specials():
@@ -74,31 +121,52 @@ def _build_specials():
         return
     global _SPECIALS
     _SPECIALS = {
-        'ctrl': _kb.Key.ctrl, 'alt': _kb.Key.alt, 'shift': _kb.Key.shift,
-        'win': _kb.Key.cmd, 'cmd': _kb.Key.cmd, 'super': _kb.Key.cmd,
-        'enter': _kb.Key.enter, 'return': _kb.Key.enter,
-        'space': _kb.Key.space, 'tab': _kb.Key.tab,
-        'esc': _kb.Key.esc, 'escape': _kb.Key.esc,
-        'backspace': _kb.Key.backspace, 'delete': _kb.Key.delete,
-        'up': _kb.Key.up, 'down': _kb.Key.down,
-        'left': _kb.Key.left, 'right': _kb.Key.right,
-        'home': _kb.Key.home, 'end': _kb.Key.end,
-        'page_up': _kb.Key.page_up, 'page_down': _kb.Key.page_down,
-        'insert': _kb.Key.insert, 'print_screen': _kb.Key.print_screen,
-        **{f'f{i}': getattr(_kb.Key, f'f{i}') for i in range(1, 13)},
+        name: getattr(_kb.Key, attr)
+        for name, attr in _SPECIAL_NAMES.items()
+        if hasattr(_kb.Key, attr)
     }
 
 _build_specials()
+
+
+def _is_known_key(name: str) -> bool:
+    n = name.strip()
+    return len(n) == 1 or n.lower() in _SPECIAL_NAMES or n.lower() in _CHAR_NAMES
+
+
+def validate_sequence(sequence: str) -> Optional[str]:
+    """Return a human-readable problem with a macro sequence, or None if valid."""
+    steps = [p.strip() for p in sequence.split(',')]
+    if not any(steps):
+        return "Sequence is empty"
+    for step in steps:
+        if not step:
+            continue
+        combo = step
+        colon = step.rfind(':')
+        if colon != -1 and step[colon + 1:].strip().isdigit():
+            combo = step[:colon]
+        for key in combo.split('+'):
+            if not key.strip():
+                return f"Empty key in '{step}' (use 'plus', 'comma' or 'colon' for those characters)"
+            if not _is_known_key(key):
+                return f"Unknown key '{key.strip()}' in '{step}'"
+    return None
 
 
 def _parse_key(name: str):
     n = name.strip().lower()
     if n in _SPECIALS:
         return _SPECIALS[n]
+    if n in _CHAR_NAMES:
+        return _CHAR_NAMES[n]
     s = name.strip()
     if len(s) == 1:
         return s
-    return _kb.KeyCode.from_char(s) if _PYNPUT else None
+    # Unknown multi-character names used to become KeyCode.from_char('f13') and
+    # silently type nothing; skip them visibly instead.
+    log.warning("Unknown key name %r in macro — skipped", name)
+    return None
 
 
 def _fire_combo(combo: str):
@@ -162,6 +230,8 @@ WM_QUIT         = 0x0012
 WM_INPUT        = 0x00FF
 
 RIDEV_INPUTSINK  = 0x00000100
+RIDEV_DEVNOTIFY  = 0x00002000
+WM_INPUT_DEVICE_CHANGE = 0x00FE
 RIM_TYPEKEYBOARD = 1
 RID_INPUT        = 0x10000003
 RIDI_DEVICENAME  = 0x20000007
@@ -330,6 +400,11 @@ _tartarus_lock = threading.Lock()
 
 _device_filtering_active = False
 
+# Opt-in only: treat macro keys from ANY keyboard as macro presses when no Razer
+# keyboard interface is present. Off by default because it hijacks those keys
+# (e.g. Q, Shift, Space) on the main keyboard.
+_ALL_KEYBOARDS = os.environ.get("SYNAPLESS_ALL_KEYBOARDS") == "1"
+
 
 # VK code → our internal key name
 _VK_NAMES: dict[int, str] = {
@@ -471,11 +546,13 @@ class _RawInputWindow:
             return
 
         self._hdevices = _find_razer_hdevices()
-        if self._hdevices:
+        if self._hdevices or not _ALL_KEYBOARDS:
+            # Register even with no Razer device present: DEVNOTIFY tells us when
+            # one is plugged in later, so hot-plug works without a restart.
             rid = _RAWINPUTDEVICE()
             rid.usUsagePage = 0x01
             rid.usUsage     = 0x06
-            rid.dwFlags     = RIDEV_INPUTSINK
+            rid.dwFlags     = RIDEV_INPUTSINK | RIDEV_DEVNOTIFY
             rid.hwndTarget  = self._hwnd
             if _u32.RegisterRawInputDevices(
                     ctypes.byref(rid), 1, ctypes.sizeof(_RAWINPUTDEVICE)):
@@ -483,10 +560,11 @@ class _RawInputWindow:
                 log.info("Device filtering enabled — %d Razer keyboard interface(s)",
                          len(self._hdevices))
             else:
-                log.warning("RegisterRawInputDevices failed (%d) — all-keyboard fallback",
-                            ctypes.get_last_error())
+                log.error("RegisterRawInputDevices failed (%d) — macros disabled",
+                          ctypes.get_last_error())
         else:
-            log.info("No Razer keyboard interfaces found — all-keyboard fallback active")
+            log.info("No Razer keyboard interfaces found — all-keyboard mode "
+                     "(SYNAPLESS_ALL_KEYBOARDS=1)")
 
         self._ready.set()
 
@@ -505,6 +583,9 @@ class _RawInputWindow:
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
         if msg == WM_INPUT:
             self._process_raw_input(lparam)
+        elif msg == WM_INPUT_DEVICE_CHANGE:
+            self._hdevices = _find_razer_hdevices()
+            log.info("Keyboard plugged/unplugged — %d Razer interface(s)", len(self._hdevices))
         return _u32.DefWindowProcW(hwnd, msg, wparam, lparam)
 
     def _process_raw_input(self, hrawinput: int):
@@ -651,8 +732,8 @@ class _KeyHook:
                                     return 1
                                 # Keydown wasn't suppressed → let keyup through too.
 
-                        else:
-                            # No device filtering — fire for any physical keyboard.
+                        elif _ALL_KEYBOARDS:
+                            # Opt-in: fire for any physical keyboard.
                             if is_down:
                                 threading.Thread(
                                     target=self._on_press, args=(name,),
@@ -716,28 +797,47 @@ class _KernelFilter:
 # ── Manager ────────────────────────────────────────────────────────────────────
 
 class MacroManager:
-    def __init__(self):
+    """
+    persist=True  — owns macros.json (debug mode / the service's API).
+    persist=False — the per-user agent: macros come from the service via
+                    replace_all(); nothing is read from or written to disk.
+    """
+
+    def __init__(self, persist: bool = True):
+        self._persist = persist
         self._macros: dict = {}
         self._active: set = set()
         self._threads: dict = {}
-        self._lock = threading.Lock()
+        self._lock = threading.Lock()        # guards _macros
+        self._state_lock = threading.Lock()  # guards _active / _threads
         self._kernel: Optional[_KernelFilter] = None
         self._raw_win: Optional[_RawInputWindow] = None
         self._hook: Optional[_KeyHook] = None
-        CONFIG_DIR.mkdir(parents=True, exist_ok=True)
-        self._load()
+        if persist:
+            _secure_config_dir()
+            self._load()
 
     # ── Persistence ───────────────────────────────────────────────
 
     def _load(self):
-        if MACRO_FILE.exists():
+        src = MACRO_FILE
+        if not src.exists() and _LEGACY_MACRO_FILE.exists():
+            src = _LEGACY_MACRO_FILE  # migrate from the old per-user location
+            log.info("Migrating macros from %s to %s", _LEGACY_MACRO_FILE, MACRO_FILE)
+        if src.exists():
             try:
-                self._macros = json.loads(MACRO_FILE.read_text(encoding='utf-8'))
+                self._macros = json.loads(src.read_text(encoding='utf-8'))
             except Exception as e:
                 log.warning("Failed to load macros: %s", e)
+            if src is not MACRO_FILE:
+                self._save()
 
     def _save(self):
-        MACRO_FILE.write_text(json.dumps(self._macros, indent=2), encoding='utf-8')
+        if not self._persist:
+            return
+        tmp = MACRO_FILE.with_suffix('.tmp')
+        tmp.write_text(json.dumps(self._macros, indent=2), encoding='utf-8')
+        os.replace(tmp, MACRO_FILE)  # atomic: no half-written file on crash
 
     def _sync_hook_keys(self):
         keys = set(self._macros.keys())
@@ -768,11 +868,26 @@ class MacroManager:
 
     def delete_macro(self, key: str):
         self._stop_thread(key)
+        with self._state_lock:
+            self._active.discard(key)
         with self._lock:
             self._macros.pop(key, None)
-            self._active.discard(key)
             self._save()
         self._sync_hook_keys()
+
+    def replace_all(self, macros: dict) -> bool:
+        """Swap in a new macro table (agent mode). Returns True if it changed."""
+        with self._lock:
+            if macros == self._macros:
+                return False
+            removed = set(self._macros) - set(macros)
+            self._macros = dict(macros)
+        for key in removed:
+            self._stop_thread(key)
+            with self._state_lock:
+                self._active.discard(key)
+        self._sync_hook_keys()
+        return True
 
     # ── Lifecycle ─────────────────────────────────────────────────
 
@@ -805,8 +920,9 @@ class MacroManager:
             self._hook.stop()
         if self._raw_win:
             self._raw_win.stop()
-        for key in list(self._threads):
-            self._stop_thread(key)
+        with self._state_lock:
+            for key in list(self._threads):
+                self._stop_thread_locked(key)
 
     # ── Handlers ─────────────────────────────────────────────────
 
@@ -821,29 +937,34 @@ class MacroManager:
 
         if mode == 'once':
             threading.Thread(target=_send, args=(seq,), daemon=True).start()
-        elif mode == 'hold':
-            if name not in self._threads:
-                self._start_spam(name, seq, interval)
-        elif mode == 'toggle':
-            if name in self._active:
-                self._active.discard(name)
-                self._stop_thread(name)
-            else:
-                self._active.add(name)
-                self._start_spam(name, seq, interval)
-        elif mode == 'start_stop':
-            if name in self._active:
-                self._active.discard(name)
-                self._stop_thread(name)
-            else:
-                self._active.add(name)
-                stop = threading.Event()
-                self._threads[name] = stop
-                def _play(n=name, s=seq, ev=stop):
-                    _play_recorded(s, ev)
-                    self._active.discard(n)
-                    self._threads.pop(n, None)
-                threading.Thread(target=_play, daemon=True).start()
+            return
+
+        # Every key event arrives on its own thread, so the check-then-start
+        # below must be atomic or a fast double press starts two loops (one of
+        # which could then never be stopped).
+        with self._state_lock:
+            if mode == 'hold':
+                if name not in self._threads:
+                    self._start_spam(name, seq, interval)
+            elif mode in ('toggle', 'start_stop'):
+                if name in self._active:
+                    self._active.discard(name)
+                    self._stop_thread_locked(name)
+                else:
+                    self._active.add(name)
+                    if mode == 'toggle':
+                        self._start_spam(name, seq, interval)
+                    else:
+                        stop = threading.Event()
+                        self._threads[name] = stop
+                        def _play(n=name, s=seq, ev=stop):
+                            _play_recorded(s, ev)
+                            with self._state_lock:
+                                # Only clean up if a newer run hasn't replaced us.
+                                if self._threads.get(n) is ev:
+                                    self._threads.pop(n, None)
+                                    self._active.discard(n)
+                        threading.Thread(target=_play, daemon=True).start()
 
     def _on_release(self, name: str):
         with self._lock:
@@ -854,6 +975,7 @@ class MacroManager:
     # ── Spam ──────────────────────────────────────────────────────
 
     def _start_spam(self, key: str, seq: str, interval: float):
+        # caller holds _state_lock
         stop = threading.Event()
         self._threads[key] = stop
         def _loop():
@@ -863,6 +985,10 @@ class MacroManager:
         threading.Thread(target=_loop, daemon=True).start()
 
     def _stop_thread(self, key: str):
+        with self._state_lock:
+            self._stop_thread_locked(key)
+
+    def _stop_thread_locked(self, key: str):
         evt = self._threads.pop(key, None)
         if evt:
             evt.set()

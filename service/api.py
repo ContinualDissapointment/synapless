@@ -3,35 +3,56 @@ FastAPI REST server.
 
 All routes are prefixed with /api/v1.
 The server binds to 127.0.0.1:8083 (localhost only) so no firewall rules needed.
+
+Security: binding to localhost is not enough on its own. Any web page the user
+visits can send requests to 127.0.0.1, and with DNS rebinding can even read the
+responses. So:
+  * requests must be addressed to localhost/127.0.0.1 (Host header check), and
+  * anything that changes state must carry the X-Synapless header. Browsers
+    won't add a custom header to a cross-site request without a CORS preflight,
+    which this server never approves.
 """
 
 import logging
 import os
 from typing import Annotated, Optional
 
-from fastapi import FastAPI, HTTPException, Path, Body
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 _STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 
 from .device_manager import DeviceManager
-from .macro_manager import MacroManager
+from .macro_manager import MacroManager, validate_sequence
 
 log = logging.getLogger(__name__)
 
 PORT = 8083
 HOST = "127.0.0.1"
 
-app = FastAPI(title="openrazer-win", version="0.1.0")
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["http://localhost", "http://127.0.0.1"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app = FastAPI(title="synapless", version="0.4.0")
+
+# Header every state-changing request must carry (see module docstring).
+CSRF_HEADER = "x-synapless"
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost"}
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+@app.middleware("http")
+async def _local_only(request: Request, call_next):
+    host = (request.headers.get("host") or "").rsplit(":", 1)[0].strip("[]").lower()
+    if host not in _ALLOWED_HOSTS:
+        # DNS rebinding: a remote page resolved to 127.0.0.1 still sends its own name.
+        return JSONResponse({"detail": "Host not allowed"}, status_code=403)
+    if request.method not in _SAFE_METHODS and request.url.path.startswith("/api/"):
+        if request.headers.get(CSRF_HEADER) != "1":
+            return JSONResponse(
+                {"detail": f"Missing {CSRF_HEADER} header (required for changes)"},
+                status_code=403,
+            )
+    return await call_next(request)
 
 # Injected at startup by daemon.py
 _manager: Optional[DeviceManager] = None
@@ -46,6 +67,13 @@ def set_manager(manager: DeviceManager) -> None:
 def set_macro_manager(manager: MacroManager) -> None:
     global _macros
     _macros = manager
+
+
+def _ok(result) -> dict:
+    """Device methods return False when the HID write failed; surface that."""
+    if result is False:
+        raise HTTPException(502, "The device did not accept the command")
+    return {"ok": True}
 
 
 def _get_device(serial: str):
@@ -116,9 +144,17 @@ class BrightnessParams(BaseModel):
 
 
 class KeyRowParams(BaseModel):
-    row: int = Field(ge=0)
-    start_col: int = Field(ge=0)
-    colors: list[list[int]]  # list of [r, g, b]
+    row: int = Field(ge=0, le=255)
+    start_col: int = Field(ge=0, le=255)
+    # [r, g, b] each. A report has 80 argument bytes: 4 header + 3 per key,
+    # so at most 25 keys per call (more used to be silently truncated).
+    colors: list[list[int]] = Field(min_length=1, max_length=25)
+
+    @model_validator(mode="after")
+    def _stop_col_fits(self):
+        if self.start_col + len(self.colors) - 1 > 255:
+            raise ValueError("start_col + number of colors must stay within 0-255")
+        return self
 
     @field_validator("colors")
     @classmethod
@@ -153,8 +189,7 @@ def get_brightness(serial: str):
 
 @app.post("/api/v1/devices/{serial}/brightness")
 def set_brightness(serial: str, params: BrightnessParams):
-    _get_device(serial).set_brightness(params.brightness)
-    return {"ok": True}
+    return _ok(_get_device(serial).set_brightness(params.brightness))
 
 
 # ── Effects ───────────────────────────────────────────────────────────────────
@@ -169,62 +204,51 @@ def _register_lighting_routes(zone: str = "backlight") -> None:
 
     @app.post(f"/api/v1/devices/{{serial}}/lighting{zp}/none", tags=["lighting"])
     def set_none(serial: str):
-        _get_device(serial).set_none_effect(zone=zone)
-        return {"ok": True}
+        return _ok(_get_device(serial).set_none_effect(zone=zone))
 
     @app.post(f"/api/v1/devices/{{serial}}/lighting{zp}/spectrum", tags=["lighting"])
     def set_spectrum(serial: str):
-        _get_device(serial).set_spectrum_effect(zone=zone)
-        return {"ok": True}
+        return _ok(_get_device(serial).set_spectrum_effect(zone=zone))
 
     @app.post(f"/api/v1/devices/{{serial}}/lighting{zp}/static", tags=["lighting"])
     def set_static(serial: str, rgb: RGB):
-        _get_device(serial).set_static_effect(rgb.r, rgb.g, rgb.b, zone=zone)
-        return {"ok": True}
+        return _ok(_get_device(serial).set_static_effect(rgb.r, rgb.g, rgb.b, zone=zone))
 
     @app.post(f"/api/v1/devices/{{serial}}/lighting{zp}/wave", tags=["lighting"])
     def set_wave(serial: str, params: WaveParams):
-        _get_device(serial).set_wave_effect(direction=params.direction, zone=zone)
-        return {"ok": True}
+        return _ok(_get_device(serial).set_wave_effect(direction=params.direction, zone=zone))
 
     @app.post(f"/api/v1/devices/{{serial}}/lighting{zp}/reactive", tags=["lighting"])
     def set_reactive(serial: str, params: SpeedRGB):
-        _get_device(serial).set_reactive_effect(params.speed, params.r, params.g, params.b, zone=zone)
-        return {"ok": True}
+        return _ok(_get_device(serial).set_reactive_effect(params.speed, params.r, params.g, params.b, zone=zone))
 
     @app.post(f"/api/v1/devices/{{serial}}/lighting{zp}/breath/random", tags=["lighting"])
     def set_breath_random(serial: str):
-        _get_device(serial).set_breath_random_effect(zone=zone)
-        return {"ok": True}
+        return _ok(_get_device(serial).set_breath_random_effect(zone=zone))
 
     @app.post(f"/api/v1/devices/{{serial}}/lighting{zp}/breath/single", tags=["lighting"])
     def set_breath_single(serial: str, rgb: RGB):
-        _get_device(serial).set_breath_single_effect(rgb.r, rgb.g, rgb.b, zone=zone)
-        return {"ok": True}
+        return _ok(_get_device(serial).set_breath_single_effect(rgb.r, rgb.g, rgb.b, zone=zone))
 
     @app.post(f"/api/v1/devices/{{serial}}/lighting{zp}/breath/dual", tags=["lighting"])
     def set_breath_dual(serial: str, params: RGBDual):
-        _get_device(serial).set_breath_dual_effect(
+        return _ok(_get_device(serial).set_breath_dual_effect(
             params.r1, params.g1, params.b1, params.r2, params.g2, params.b2, zone=zone
-        )
-        return {"ok": True}
+        ))
 
     @app.post(f"/api/v1/devices/{{serial}}/lighting{zp}/starlight/random", tags=["lighting"])
-    def set_starlight_random(serial: str, speed: int = 1):
-        _get_device(serial).set_starlight_random_effect(speed=speed, zone=zone)
-        return {"ok": True}
+    def set_starlight_random(serial: str, speed: int = Query(1, ge=1, le=3)):
+        return _ok(_get_device(serial).set_starlight_random_effect(speed=speed, zone=zone))
 
     @app.post(f"/api/v1/devices/{{serial}}/lighting{zp}/starlight/single", tags=["lighting"])
     def set_starlight_single(serial: str, params: SpeedRGB):
-        _get_device(serial).set_starlight_single_effect(params.speed, params.r, params.g, params.b, zone=zone)
-        return {"ok": True}
+        return _ok(_get_device(serial).set_starlight_single_effect(params.speed, params.r, params.g, params.b, zone=zone))
 
     @app.post(f"/api/v1/devices/{{serial}}/lighting{zp}/starlight/dual", tags=["lighting"])
     def set_starlight_dual(serial: str, params: SpeedRGBDual):
-        _get_device(serial).set_starlight_dual_effect(
+        return _ok(_get_device(serial).set_starlight_dual_effect(
             params.speed, params.r1, params.g1, params.b1, params.r2, params.g2, params.b2, zone=zone
-        )
-        return {"ok": True}
+        ))
 
 
 # Register routes for all zones
@@ -236,16 +260,14 @@ for _zone in ("backlight", "logo", "scroll"):
 
 @app.post("/api/v1/devices/{serial}/lighting/custom", tags=["lighting"])
 def set_custom_effect(serial: str):
-    _get_device(serial).set_custom_effect()
-    return {"ok": True}
+    return _ok(_get_device(serial).set_custom_effect())
 
 
 @app.post("/api/v1/devices/{serial}/lighting/keyrow", tags=["lighting"])
 def set_key_row(serial: str, params: KeyRowParams):
     flat = bytes(c for rgb in params.colors for c in rgb)
     stop_col = params.start_col + len(params.colors) - 1
-    _get_device(serial).set_key_row(params.row, params.start_col, stop_col, flat)
-    return {"ok": True}
+    return _ok(_get_device(serial).set_key_row(params.row, params.start_col, stop_col, flat))
 
 
 # ── DPI ───────────────────────────────────────────────────────────────────────
@@ -260,8 +282,7 @@ def get_dpi(serial: str):
 @app.post("/api/v1/devices/{serial}/dpi", tags=["mouse"])
 def set_dpi(serial: str, params: DPIParams):
     dpi_y = params.dpi_y if params.dpi_y is not None else params.dpi_x
-    _get_device(serial).set_dpi_xy(params.dpi_x, dpi_y)
-    return {"ok": True}
+    return _ok(_get_device(serial).set_dpi_xy(params.dpi_x, dpi_y))
 
 
 # ── Polling rate ──────────────────────────────────────────────────────────────
@@ -273,8 +294,7 @@ def get_polling(serial: str):
 
 @app.post("/api/v1/devices/{serial}/polling", tags=["mouse"])
 def set_polling(serial: str, params: PollRateParams):
-    _get_device(serial).set_poll_rate(params.hz)
-    return {"ok": True}
+    return _ok(_get_device(serial).set_poll_rate(params.hz))
 
 
 # ── Battery ───────────────────────────────────────────────────────────────────
@@ -328,6 +348,14 @@ class MacroConfig(BaseModel):
     def valid_mode(cls, v):
         if v not in ('once', 'hold', 'toggle', 'start_stop'):
             raise ValueError("mode must be once, hold, toggle, or start_stop")
+        return v
+
+    @field_validator('sequence')
+    @classmethod
+    def valid_sequence(cls, v):
+        problem = validate_sequence(v)
+        if problem:
+            raise ValueError(problem)
         return v
 
 
